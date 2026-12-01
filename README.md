@@ -238,7 +238,7 @@ Subsequent pre-releases auto-increment: `1.0.1-alpha.0` -> `1.0.1-alpha.1`.
 
 | Variable | Description | Default |
 |---|---|---|
-| `GH_TOKEN` | GitHub personal access token (required for publishing) | |
+| `GH_TOKEN` | GitHub personal access token or GitHub App installation token (required for publishing) | |
 | `GIT_AUTHOR_NAME` | Git author name | `sbayw-bot` |
 | `GIT_AUTHOR_EMAIL` | Git author email | `<sbayw-bot current primary email>` |
 | `GIT_COMMITTER_NAME` | Git committer name | Falls back to `GIT_AUTHOR_NAME` |
@@ -248,9 +248,16 @@ Environment variables can be set in a `donder-release.env` file in your project 
 
 #### GH_TOKEN permissions
 
-The `GH_TOKEN` must be a personal access token with **Contents: Read and write** permission on the target repository. This allows donder-release to push commits, tags, and create GitHub releases.
+`GH_TOKEN` can be a personal access token or a GitHub App installation token. Either way it needs **Contents: Read and write** permission on the target repository, which allows donder-release to push the release commit and tag and create the GitHub release.
 
-If the current branch is protected, the user that created the PAT must be added to the branch protection bypass list (**Settings > Rules > Rulesets** or **Settings > Branches > Allow specified actors to bypass required pull requests**).
+- **Fine-grained personal access token**: grant **Contents: Read and write** on the repository.
+- **Classic personal access token**: the `repo` scope, or `public_repo` for a public repository.
+- **GitHub App installation token**: give the App **Contents: Read and write**, install it on the repository, and mint the token in your workflow (see [Using a GitHub App](#using-a-github-app)). Installation tokens expire one hour after they are created.
+
+If the release branch is protected, the token's identity must be allowed to bypass the protection:
+
+- **Rulesets** (**Settings > Rules > Rulesets**) accept repository roles, teams and GitHub Apps on the bypass list, but not individual users. Add the GitHub App, or a team that contains the token's user.
+- **Branch protection rules** (**Settings > Branches**) accept users, teams and GitHub Apps under **Allow specified actors to bypass required pull requests**.
 
 ## CI / GitHub Actions
 
@@ -295,6 +302,28 @@ jobs:
 ```
 
 > **Note:** Use `persist-credentials: false` on checkout so donder-release authenticates with your `GH_TOKEN` instead of the default `GITHUB_TOKEN`.
+
+#### Using a GitHub App
+
+To release with a GitHub App instead of a personal access token, store the App's client ID and private key in the repository or organization (`RELEASE_APP_CLIENT_ID` and `RELEASE_APP_PRIVATE_KEY` below), then mint an installation token with [`actions/create-github-app-token`](https://github.com/actions/create-github-app-token) and pass it as `GH_TOKEN`:
+
+```yaml
+      - run: cargo install donder-release
+
+      # Installation tokens expire after one hour, so mint it right before releasing
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+      - name: Run donder-release
+        run: donder-release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+```
+
+If the release branch is protected, add the App to the bypass list (see [GH_TOKEN permissions](#gh_token-permissions)).
 
 ## Conventional Commits
 

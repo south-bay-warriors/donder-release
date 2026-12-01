@@ -297,7 +297,7 @@ impl Pkg {
     pub fn write_notes(&mut self, preview: &bool, git: &Git, types: &ReleaseTypes, changelog_file: &str) -> Result<()> {
         logInfo!("Writing release notes");
 
-        let origin_url = git.origin_url().context("failed to get git orin url")?;
+        let origin_url = git.origin_url();
 
         self.changelog.write_notes(
             &self.last_release.tag(),

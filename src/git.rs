@@ -7,7 +7,7 @@ use chrono::Local;
 #[derive(Debug, Default)]
 pub struct Git {
     repo_url: String,
-    token: String,
+    host: String,
     author: String,
     email: String,
     pub owner: String,
@@ -29,11 +29,24 @@ const DEFAULT_EMAIL: &str = "support@southbaywarriors.com";
 
 /// Parses a git remote URL and returns (host, owner, repo).
 fn parse_origin_url(url: &str) -> Result<(String, String, String)> {
-    let re = Regex::new(r"(git@|https://)([\w\.@]+)(/|:)([\w,\-,_\.]+)/([\w,\-,_\.]+?)(?:\.git)?/?$").unwrap();
+    // Credentials in an HTTPS remote (https://user:token@host/...) are dropped,
+    // so they never reach the public links built from the host
+    let re = Regex::new(r"(git@|https://)(?:[^@/]+@)?([\w\.]+)(/|:)([\w,\-,_\.]+)/([\w,\-,_\.]+?)(?:\.git)?/?$").unwrap();
     let caps = re.captures(url)
         .context(format!("failed to parse remote url: {}", url))?;
 
     Ok((caps[2].to_string(), caps[4].to_string(), caps[5].to_string()))
+}
+
+/// HTTPS URL that git commands use to reach the remote.
+/// The token goes in the password with `x-access-token` as the username, which GitHub accepts
+/// for App installation tokens and personal access tokens alike. Without a token (preview mode)
+/// the URL carries no credentials.
+fn remote_url(token: &str, host: &str, owner: &str, repo: &str) -> String {
+    match token.is_empty() {
+        true => format!("https://{}/{}/{}.git", host, owner, repo),
+        false => format!("https://x-access-token:{}@{}/{}/{}.git", token, host, owner, repo),
+    }
 }
 
 impl Git {
@@ -75,8 +88,8 @@ impl Git {
 
         Ok(
             Self {
-                repo_url: format!("https://{}@{}/{}/{}.git", token, &host, &owner, &repo),
-                token: token.to_string(),
+                repo_url: remote_url(token, &host, &owner, &repo),
+                host,
                 author,
                 email,
                 owner,
@@ -112,11 +125,9 @@ impl Git {
         Ok(())
     }
 
-    pub fn origin_url(&self) -> Result<String> {
-        let url = self.repo_url
-            .replace(&format!("{}@", self.token), "")
-            .replace(".git", "");
-        Ok(url)
+    /// Public URL of the repository, used for links in the release notes
+    pub fn origin_url(&self) -> String {
+        format!("https://{}/{}/{}", self.host, self.owner, self.repo)
     }
 
     pub fn get_tags(&self, prefix: &str) -> Result<Vec<ReleaseInfo>> {
@@ -938,6 +949,80 @@ mod tests {
         assert_eq!(repo, "com.example.subdomain");
     }
 
+    #[test]
+    fn parse_origin_url_https_drops_token() {
+        let (host, owner, repo) = parse_origin_url("https://ghp_example123@github.com/owner/repo.git").unwrap();
+        assert_eq!(host, "github.com");
+        assert_eq!(owner, "owner");
+        assert_eq!(repo, "repo");
+    }
+
+    #[test]
+    fn parse_origin_url_https_drops_username_and_password() {
+        let (host, owner, repo) = parse_origin_url("https://x-access-token:ghs_example123@github.com/owner/repo.git").unwrap();
+        assert_eq!(host, "github.com");
+        assert_eq!(owner, "owner");
+        assert_eq!(repo, "repo");
+    }
+
+    // remote_url and origin_url tests
+
+    /// A Git built the way Git::new builds it from a parsed remote
+    fn git_for_remote(token: &str, host: &str, owner: &str, repo: &str) -> Git {
+        Git {
+            repo_url: remote_url(token, host, owner, repo),
+            host: host.to_string(),
+            author: String::new(),
+            email: String::new(),
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            original_env: vec![],
+        }
+    }
+
+    #[test]
+    fn remote_url_passes_token_as_password() {
+        // Installation, fine-grained and classic tokens all go in the password
+        for token in ["ghs_abc123", "github_pat_abc123", "ghp_abc123"] {
+            assert_eq!(
+                remote_url(token, "github.com", "owner", "repo"),
+                format!("https://x-access-token:{}@github.com/owner/repo.git", token),
+            );
+        }
+    }
+
+    #[test]
+    fn remote_url_without_token_has_no_credentials() {
+        assert_eq!(remote_url("", "github.com", "owner", "repo"), "https://github.com/owner/repo.git");
+    }
+
+    #[test]
+    fn origin_url_has_no_credentials() {
+        let git = git_for_remote("ghs_abc123", "github.com", "owner", "repo");
+        assert_eq!(git.origin_url(), "https://github.com/owner/repo");
+    }
+
+    #[test]
+    fn origin_url_without_token() {
+        let git = git_for_remote("", "github.com", "owner", "repo");
+        assert_eq!(git.origin_url(), "https://github.com/owner/repo");
+    }
+
+    #[test]
+    fn credentials_in_the_remote_stay_out_of_public_links() {
+        let (host, owner, repo) = parse_origin_url("https://ghp_example123@github.com/owner/repo.git").unwrap();
+        let git = git_for_remote("ghs_abc123", &host, &owner, &repo);
+
+        assert_eq!(git.origin_url(), "https://github.com/owner/repo");
+        assert_eq!(git.repo_url, "https://x-access-token:ghs_abc123@github.com/owner/repo.git");
+    }
+
+    #[test]
+    fn origin_url_keeps_git_inside_repo_name() {
+        let git = git_for_remote("ghs_abc123", "github.com", "owner", "owner.github.io");
+        assert_eq!(git.origin_url(), "https://github.com/owner/owner.github.io");
+    }
+
     // resolve_env tests
 
     #[test]
@@ -1002,7 +1087,7 @@ mod tests {
     fn make_git_with_env(original_env: Vec<(String, Option<String>)>) -> Git {
         Git {
             repo_url: String::new(),
-            token: String::new(),
+            host: String::new(),
             author: String::new(),
             email: String::new(),
             owner: String::new(),
