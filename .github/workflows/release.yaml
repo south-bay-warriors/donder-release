@@ -53,6 +53,15 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
+      - run: cargo build
+
+      # Installation tokens expire after one hour, so mint it after the build
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
       - name: Run donder-release
         id: donder
         run: |
@@ -67,7 +76,9 @@ jobs:
             echo "released=true" >> $GITHUB_OUTPUT
           fi
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GIT_AUTHOR_NAME: sbayw-release[bot]
+          GIT_AUTHOR_EMAIL: 363623964+sbayw-release[bot]@users.noreply.github.com
 
       - name: Publish to crates.io
         if: steps.donder.outputs.released == 'true'
