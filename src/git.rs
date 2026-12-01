@@ -274,7 +274,7 @@ impl Git {
         undo_tag.and(undo_commit)
             .with_context(|| format!("failed to push release ({}) and to roll back the local release commit and tag", push_error))?;
 
-        bail!("failed to push release, token may be invalid: {}", push_error);
+        bail!("{}", push_failure_message(&push_error));
     }
 
     /// Object id of the tag on the remote, or None if the remote doesn't have it
@@ -406,6 +406,38 @@ fn parse_ls_remote_ref(output: &str, ref_name: &str) -> Option<String> {
     })
 }
 
+/// Common causes of a rejected push, matched against git's stderr, with a hint for each.
+/// GH006 and GH013 are GitHub's codes for branch protection and ruleset rejections.
+const PUSH_FAILURE_HINTS: [(&[&str], &str); 3] = [
+    (
+        &["GH006", "GH013"],
+        "the push was rejected by a ruleset or branch protection rule; allow the user or GitHub App behind GH_TOKEN to bypass it",
+    ),
+    (
+        &["(fetch first)", "(non-fast-forward)"],
+        "the remote branch has commits that the local branch doesn't; update the local branch and run donder-release again",
+    ),
+    (
+        &["Authentication failed", "The requested URL returned error: 403"],
+        "GH_TOKEN was rejected or can't push to this repository; it needs Contents: read and write",
+    ),
+];
+
+/// Error message for a release push that failed and was rolled back locally
+fn push_failure_message(push_error: &str) -> String {
+    let message = format!("failed to push release, rolled back the local release commit and tag: {}", push_error);
+
+    let hint = PUSH_FAILURE_HINTS
+        .iter()
+        .find(|(markers, _)| markers.iter().any(|marker| push_error.contains(marker)))
+        .map(|(_, hint)| hint);
+
+    match hint {
+        Some(hint) => format!("{}\nhint: {}", message, hint),
+        None => message,
+    }
+}
+
 /// Sorts releases newest first, comparing versions numerically so v1.2.10 > v1.2.9
 fn sort_releases_desc(releases: &mut [ReleaseInfo]) {
     releases.sort_by(|a, b| b.version.cmp(&a.version));
@@ -511,6 +543,110 @@ mod tests {
     #[test]
     fn parse_ls_remote_ref_empty_output() {
         assert_eq!(parse_ls_remote_ref("", "refs/tags/v1.0.2"), None);
+    }
+
+    // push_failure_message tests
+
+    const ROLLED_BACK: &str = "failed to push release, rolled back the local release commit and tag";
+
+    #[test]
+    fn push_failure_message_ruleset_rejection() {
+        let stderr = "remote: error: GH013: Repository rule violations found for refs/heads/main.\n\
+            remote: - Changes must be made through a pull request.\n\
+            To https://github.com/owner/repo.git\n \
+            ! [remote rejected] HEAD -> main (push declined due to repository rule violations)\n\
+            error: failed to push some refs to 'https://github.com/owner/repo.git'";
+
+        assert_eq!(
+            push_failure_message(stderr),
+            format!(
+                "{}: {}\nhint: the push was rejected by a ruleset or branch protection rule; allow the user or GitHub App behind GH_TOKEN to bypass it",
+                ROLLED_BACK, stderr,
+            ),
+        );
+    }
+
+    #[test]
+    fn push_failure_message_branch_protection_rejection() {
+        let stderr = "remote: error: GH006: Protected branch update failed for refs/heads/main.\n\
+            remote: error: Changes must be made through a pull request.\n\
+            To https://github.com/owner/repo.git\n \
+            ! [remote rejected] HEAD -> main (protected branch hook declined)\n\
+            error: failed to push some refs to 'https://github.com/owner/repo.git'";
+
+        assert_eq!(
+            push_failure_message(stderr),
+            format!(
+                "{}: {}\nhint: the push was rejected by a ruleset or branch protection rule; allow the user or GitHub App behind GH_TOKEN to bypass it",
+                ROLLED_BACK, stderr,
+            ),
+        );
+    }
+
+    #[test]
+    fn push_failure_message_remote_has_new_commits() {
+        let stderr = "To https://github.com/owner/repo.git\n \
+            ! [rejected]        HEAD -> main (fetch first)\n \
+            ! [rejected]        v1.2.0 -> v1.2.0 (atomic push failed)\n\
+            error: failed to push some refs to 'https://github.com/owner/repo.git'";
+
+        assert_eq!(
+            push_failure_message(stderr),
+            format!(
+                "{}: {}\nhint: the remote branch has commits that the local branch doesn't; update the local branch and run donder-release again",
+                ROLLED_BACK, stderr,
+            ),
+        );
+    }
+
+    #[test]
+    fn push_failure_message_non_fast_forward() {
+        let stderr = "To https://github.com/owner/repo.git\n \
+            ! [rejected]        HEAD -> main (non-fast-forward)\n\
+            error: failed to push some refs to 'https://github.com/owner/repo.git'";
+
+        assert_eq!(
+            push_failure_message(stderr),
+            format!(
+                "{}: {}\nhint: the remote branch has commits that the local branch doesn't; update the local branch and run donder-release again",
+                ROLLED_BACK, stderr,
+            ),
+        );
+    }
+
+    #[test]
+    fn push_failure_message_invalid_token() {
+        let stderr = "remote: Invalid username or token. Password authentication is not supported for Git operations.\n\
+            fatal: Authentication failed for 'https://github.com/owner/repo.git/'";
+
+        assert_eq!(
+            push_failure_message(stderr),
+            format!(
+                "{}: {}\nhint: GH_TOKEN was rejected or can't push to this repository; it needs Contents: read and write",
+                ROLLED_BACK, stderr,
+            ),
+        );
+    }
+
+    #[test]
+    fn push_failure_message_token_without_write_access() {
+        let stderr = "remote: Permission to owner/repo.git denied to some-user.\n\
+            fatal: unable to access 'https://github.com/owner/repo.git/': The requested URL returned error: 403";
+
+        assert_eq!(
+            push_failure_message(stderr),
+            format!(
+                "{}: {}\nhint: GH_TOKEN was rejected or can't push to this repository; it needs Contents: read and write",
+                ROLLED_BACK, stderr,
+            ),
+        );
+    }
+
+    #[test]
+    fn push_failure_message_unrecognised_error_has_no_hint() {
+        let stderr = "fatal: unable to access 'https://github.com/owner/repo.git/': Could not resolve host: github.com";
+
+        assert_eq!(push_failure_message(stderr), format!("{}: {}", ROLLED_BACK, stderr));
     }
 
     // parse_version tests
