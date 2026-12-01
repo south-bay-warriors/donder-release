@@ -8,24 +8,49 @@ use chrono::Local;
 pub struct Git {
     repo_url: String,
     host: String,
-    author: String,
-    email: String,
     pub owner: String,
     pub repo: String,
     /// Original env var values to restore on drop
     original_env: Vec<(String, Option<String>)>,
 }
 
-/// Resolves value from environment variables with cross-fallback.
-/// Tries `primary` env var first, then `fallback`, then returns the default.
-fn resolve_env(primary: &str, fallback: &str, default: &str) -> String {
-    std::env::var(primary)
-        .or_else(|_| std::env::var(fallback))
-        .unwrap_or(default.to_string())
+/// Identity variables to set so that when only the author or only the committer is given,
+/// the other matches it. Variables already set are kept, and a pair with neither set is
+/// left to git's own configuration (user.name and user.email).
+fn identity_fallbacks(lookup: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let pairs = [
+        ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"),
+        ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"),
+    ];
+
+    let mut fallbacks = vec![];
+    for (author, committer) in pairs {
+        match (lookup(author), lookup(committer)) {
+            (Some(value), None) => fallbacks.push((committer, value)),
+            (None, Some(value)) => fallbacks.push((author, value)),
+            _ => {},
+        }
+    }
+
+    fallbacks
 }
 
-const DEFAULT_NAME: &str = "sbayw-bot";
-const DEFAULT_EMAIL: &str = "support@southbaywarriors.com";
+/// Fails when git can't resolve the identity to commit the release with.
+/// `envs` are extra environment variables for the git command.
+fn check_identity_with(envs: &[(&str, &str)]) -> Result<()> {
+    for ident in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
+        let output = Command::new("git")
+            .args(["var", ident])
+            .envs(envs.iter().copied())
+            .output()?;
+
+        if !output.status.success() {
+            bail!("git has no identity to commit the release with; set GIT_AUTHOR_NAME and GIT_AUTHOR_EMAIL, or git's user.name and user.email");
+        }
+    }
+
+    Ok(())
+}
 
 /// Parses a git remote URL and returns (host, owner, repo).
 fn parse_origin_url(url: &str) -> Result<(String, String, String)> {
@@ -59,19 +84,11 @@ impl Git {
             .map(|key| (key.to_string(), std::env::var(key).ok()))
             .collect();
 
-        // Resolve git identity from environment variables with cross-fallback
-        let author = resolve_env("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME", DEFAULT_NAME);
-        let email = resolve_env("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL", DEFAULT_EMAIL);
-
-        // Set only missing identity env vars so git picks them up.
-        // This ensures git commit works in environments without a global git config (e.g. CI runners).
+        // When only the author or only the committer identity is given, use it for both.
         // Safety: called during single-threaded initialization before tokio runtime starts.
-        let env_values = [&author, &email, &author, &email];
         unsafe {
-            for (key, value) in env_keys.iter().zip(env_values.iter()) {
-                if std::env::var(key).is_err() {
-                    std::env::set_var(key, value);
-                }
+            for (key, value) in identity_fallbacks(|key| std::env::var(key).ok()) {
+                std::env::set_var(key, value);
             }
         }
 
@@ -90,8 +107,6 @@ impl Git {
             Self {
                 repo_url: remote_url(token, &host, &owner, &repo),
                 host,
-                author,
-                email,
                 owner,
                 repo,
                 original_env,
@@ -123,6 +138,11 @@ impl Git {
             .output()?;
 
         Ok(())
+    }
+
+    /// Fails when git can't resolve the identity to commit the release with
+    pub fn check_identity(&self) -> Result<()> {
+        check_identity_with(&[])
     }
 
     /// Public URL of the repository, used for links in the release notes
@@ -242,7 +262,7 @@ impl Git {
         }
 
         let output = Command::new("git")
-            .args(["commit", &format!("--author=\"{} <{}>\"", self.author, self.email), "-m", message])
+            .args(["commit", "-m", message])
             .output()?;
 
         if !output.status.success() {
@@ -972,8 +992,6 @@ mod tests {
         Git {
             repo_url: remote_url(token, host, owner, repo),
             host: host.to_string(),
-            author: String::new(),
-            email: String::new(),
             owner: owner.to_string(),
             repo: repo.to_string(),
             original_env: vec![],
@@ -1023,63 +1041,86 @@ mod tests {
         assert_eq!(git.origin_url(), "https://github.com/owner/owner.github.io");
     }
 
-    // resolve_env tests
+    // identity_fallbacks tests
 
-    #[test]
-    fn resolve_env_returns_primary() {
-        let primary = "GIT_AUTHOR_NAME";
-        let fallback = "GIT_COMMITTER_NAME";
-        let orig_primary = std::env::var(primary).ok();
-        let orig_fallback = std::env::var(fallback).ok();
-
-        unsafe { std::env::set_var(primary, "primary_val"); }
-        unsafe { std::env::set_var(fallback, "fallback_val"); }
-
-        let result = resolve_env(primary, fallback, "default");
-        assert_eq!(result, "primary_val");
-
-        unsafe {
-            match &orig_primary { Some(v) => std::env::set_var(primary, v), None => std::env::remove_var(primary) }
-            match &orig_fallback { Some(v) => std::env::set_var(fallback, v), None => std::env::remove_var(fallback) }
-        }
+    fn lookup_in(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |key| vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     }
 
     #[test]
-    fn resolve_env_falls_back_to_secondary() {
-        let primary = "GIT_AUTHOR_EMAIL";
-        let fallback = "GIT_COMMITTER_EMAIL";
-        let orig_primary = std::env::var(primary).ok();
-        let orig_fallback = std::env::var(fallback).ok();
-
-        unsafe { std::env::remove_var(primary); }
-        unsafe { std::env::set_var(fallback, "fallback_val"); }
-
-        let result = resolve_env(primary, fallback, "default");
-        assert_eq!(result, "fallback_val");
-
-        unsafe {
-            match &orig_primary { Some(v) => std::env::set_var(primary, v), None => std::env::remove_var(primary) }
-            match &orig_fallback { Some(v) => std::env::set_var(fallback, v), None => std::env::remove_var(fallback) }
-        }
+    fn identity_fallbacks_sets_nothing_without_an_identity() {
+        assert!(identity_fallbacks(lookup_in(&[])).is_empty());
     }
 
     #[test]
-    fn resolve_env_returns_default() {
-        let primary = "GIT_COMMITTER_NAME";
-        let fallback = "GIT_AUTHOR_NAME";
-        let orig_primary = std::env::var(primary).ok();
-        let orig_fallback = std::env::var(fallback).ok();
+    fn identity_fallbacks_leaves_unset_name_to_git_config() {
+        assert_eq!(
+            identity_fallbacks(lookup_in(&[("GIT_AUTHOR_EMAIL", "bot@example.com")])),
+            vec![("GIT_COMMITTER_EMAIL", "bot@example.com".to_string())],
+        );
+    }
 
-        unsafe { std::env::remove_var(primary); }
-        unsafe { std::env::remove_var(fallback); }
+    #[test]
+    fn identity_fallbacks_copies_author_to_committer() {
+        assert_eq!(
+            identity_fallbacks(lookup_in(&[("GIT_AUTHOR_NAME", "bot"), ("GIT_AUTHOR_EMAIL", "bot@example.com")])),
+            vec![
+                ("GIT_COMMITTER_NAME", "bot".to_string()),
+                ("GIT_COMMITTER_EMAIL", "bot@example.com".to_string()),
+            ],
+        );
+    }
 
-        let result = resolve_env(primary, fallback, "default_val");
-        assert_eq!(result, "default_val");
+    #[test]
+    fn identity_fallbacks_copies_committer_to_author() {
+        assert_eq!(
+            identity_fallbacks(lookup_in(&[("GIT_COMMITTER_NAME", "bot"), ("GIT_COMMITTER_EMAIL", "bot@example.com")])),
+            vec![
+                ("GIT_AUTHOR_NAME", "bot".to_string()),
+                ("GIT_AUTHOR_EMAIL", "bot@example.com".to_string()),
+            ],
+        );
+    }
 
-        unsafe {
-            match &orig_primary { Some(v) => std::env::set_var(primary, v), None => std::env::remove_var(primary) }
-            match &orig_fallback { Some(v) => std::env::set_var(fallback, v), None => std::env::remove_var(fallback) }
-        }
+    #[test]
+    fn identity_fallbacks_keeps_variables_that_are_set() {
+        let vars = [
+            ("GIT_AUTHOR_NAME", "author"),
+            ("GIT_AUTHOR_EMAIL", "author@example.com"),
+            ("GIT_COMMITTER_NAME", "committer"),
+            ("GIT_COMMITTER_EMAIL", "committer@example.com"),
+        ];
+        assert!(identity_fallbacks(lookup_in(&vars)).is_empty());
+    }
+
+    // check_identity tests
+
+    #[test]
+    fn check_identity_rejects_an_empty_name() {
+        let envs = [
+            ("GIT_AUTHOR_NAME", ""),
+            ("GIT_AUTHOR_EMAIL", "bot@example.com"),
+            ("GIT_COMMITTER_NAME", ""),
+            ("GIT_COMMITTER_EMAIL", "bot@example.com"),
+        ];
+
+        assert_eq!(
+            check_identity_with(&envs).unwrap_err().to_string(),
+            "git has no identity to commit the release with; set GIT_AUTHOR_NAME and GIT_AUTHOR_EMAIL, or git's user.name and user.email",
+        );
+    }
+
+    #[test]
+    fn check_identity_accepts_a_complete_identity() {
+        let envs = [
+            ("GIT_AUTHOR_NAME", "bot"),
+            ("GIT_AUTHOR_EMAIL", "bot@example.com"),
+            ("GIT_COMMITTER_NAME", "bot"),
+            ("GIT_COMMITTER_EMAIL", "bot@example.com"),
+        ];
+
+        assert!(check_identity_with(&envs).is_ok());
     }
 
     // env var save/restore tests
@@ -1088,8 +1129,6 @@ mod tests {
         Git {
             repo_url: String::new(),
             host: String::new(),
-            author: String::new(),
-            email: String::new(),
             owner: String::new(),
             repo: String::new(),
             original_env,
@@ -1104,7 +1143,7 @@ mod tests {
         unsafe { std::env::set_var(key, "my-name"); }
         let git = make_git_with_env(vec![(key.to_string(), Some("my-name".to_string()))]);
 
-        unsafe { std::env::set_var(key, "sbayw-bot"); }
+        unsafe { std::env::set_var(key, "bot"); }
         drop(git);
 
         assert_eq!(std::env::var(key).unwrap(), "my-name");
@@ -1147,7 +1186,7 @@ mod tests {
         unsafe { std::env::set_var(key, "my-name"); }
         let git = make_git_with_env(vec![(key.to_string(), Some("my-name".to_string()))]);
 
-        unsafe { std::env::set_var(key, "sbayw-bot"); }
+        unsafe { std::env::set_var(key, "bot"); }
         drop(git);
 
         assert_eq!(std::env::var(key).unwrap(), "my-name");
@@ -1189,7 +1228,7 @@ mod tests {
         unsafe { std::env::remove_var(key); }
         let git = make_git_with_env(vec![(key.to_string(), None)]);
 
-        unsafe { std::env::set_var(key, "sbayw-bot"); }
+        unsafe { std::env::set_var(key, "bot"); }
         drop(git);
 
         assert!(std::env::var(key).is_err());
