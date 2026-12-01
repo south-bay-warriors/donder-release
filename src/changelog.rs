@@ -18,8 +18,38 @@ pub struct ChangelogCommit {
     pub section_type: String,
     pub scope: String,
     pub desc: String,
-    pub breaking: String,
+    pub breaking: Vec<String>,
     pub hash: String,
+}
+
+/// Values of the breaking change footers in a commit body, in order.
+/// `BREAKING-CHANGE` is a synonym of `BREAKING CHANGE`, and a value can wrap onto the
+/// following lines, up to a blank line or the next footer.
+fn breaking_change_footers(body: &str) -> Vec<String> {
+    // A footer line starts with a token followed by ": " or " #", e.g. "Refs: abc" or "Closes #16"
+    let footer_start = Regex::new(r"^[\w-]+(: | #)").unwrap();
+    let breaking_footer = Regex::new(r"^BREAKING[ -]CHANGE: (.*)").unwrap();
+
+    let mut footers: Vec<String> = vec![];
+    let mut in_breaking_footer = false;
+
+    for line in body.lines() {
+        if let Some(caps) = breaking_footer.captures(line) {
+            footers.push(caps[1].to_string());
+            in_breaking_footer = true;
+        } else if line.trim().is_empty() || footer_start.is_match(line) {
+            in_breaking_footer = false;
+        } else if in_breaking_footer && let Some(footer) = footers.last_mut() {
+            footer.push(' ');
+            footer.push_str(line.trim());
+        }
+    }
+
+    footers
+        .into_iter()
+        .map(|footer| footer.trim().to_string())
+        .filter(|footer| !footer.is_empty())
+        .collect()
 }
 
 impl Changelog {
@@ -36,7 +66,7 @@ impl Changelog {
             section_type: String::new(),
             scope: String::new(),
             desc: String::new(),
-            breaking: String::new(),
+            breaking: vec![],
             hash: git_commit.hash.clone(),
         };
 
@@ -60,7 +90,7 @@ impl Changelog {
                 }
                 // Check for ! breaking change marker
                 if caps.get(3).is_some() {
-                    commit.breaking = caps.get(4).map_or(String::new(), |d| d.as_str().to_string());
+                    commit.breaking = caps.get(4).map(|d| d.as_str().to_string()).into_iter().collect();
                 }
                 match caps.get(4) {
                     Some(d) => commit.desc = d.as_str().to_string(),
@@ -70,41 +100,36 @@ impl Changelog {
             None => (),
         }
 
-        // Parse commit body
-        for line in git_commit.body.lines() {
-            // Breaking changes
-            if line.starts_with("BREAKING CHANGE: ") {
-                commit.breaking = line.replace("BREAKING CHANGE: ", "").to_string();
+        // Breaking change footers replace the description of a "!" commit
+        let footers = breaking_change_footers(&git_commit.body);
+        if !footers.is_empty() {
+            commit.breaking = footers;
 
-                // Get commit info if no section type is found, this can happen if the commit
-                // is not in the range of release_types but it's still relevant for the changelog
-                // because it contains a breaking change, which should trigger a major release.
-                if commit.section_type.is_empty() {
-                    let re = Regex::new(r"^(\w+)(\([\w\-\./]+\))?(!)?: (.+)").unwrap();
-                    let caps = re.captures(&git_commit.subject);
-                    match caps {
-                        Some(caps) => {
-                            commit.section_type = caps[1].to_string();
-                            match caps.get(2) {
-                                Some(s) => {
-                                    commit.scope = s.as_str()
-                                        .trim_matches(|c| c == '(' || c == ')')
-                                        .to_string();
-                                },
-                                None => (),
-                            }
-                            match caps.get(4) {
-                                Some(d) => commit.desc = d.as_str().to_string(),
-                                None => (),
-                            }
-                        },
-                        None => (),
-                    }
+            // Get commit info if no section type is found, this can happen if the commit
+            // is not in the range of release_types but it's still relevant for the changelog
+            // because it contains a breaking change, which should trigger a major release.
+            if commit.section_type.is_empty() {
+                let re = Regex::new(r"^(\w+)(\([\w\-\./]+\))?(!)?: (.+)").unwrap();
+                let caps = re.captures(&git_commit.subject);
+                match caps {
+                    Some(caps) => {
+                        commit.section_type = caps[1].to_string();
+                        match caps.get(2) {
+                            Some(s) => {
+                                commit.scope = s.as_str()
+                                    .trim_matches(|c| c == '(' || c == ')')
+                                    .to_string();
+                            },
+                            None => (),
+                        }
+                        match caps.get(4) {
+                            Some(d) => commit.desc = d.as_str().to_string(),
+                            None => (),
+                        }
+                    },
+                    None => (),
                 }
             }
-
-            // Footers
-            // TODO: Add support for multiple footers
         }
 
         // Ignore commits without section type
@@ -242,8 +267,8 @@ impl Changelog {
         // Write breaking changes section
         if !breaking_changes.is_empty() {
             self.notes.push_str("\r\n### BREAKING CHANGES\r\n");
-            for commit in breaking_changes {
-                self.notes.push_str(&format!("- {}\r\n", commit.breaking));
+            for breaking in breaking_changes.iter().flat_map(|c| &c.breaking) {
+                self.notes.push_str(&format!("- {}\r\n", breaking));
             }
         }
 
@@ -399,7 +424,7 @@ mod tests {
         cl.parse_commit(&release_types(), &commit);
 
         assert_eq!(cl.commits.len(), 1);
-        assert_eq!(cl.commits[0].breaking, "removed old endpoint");
+        assert_eq!(cl.commits[0].breaking, vec!["removed old endpoint"]);
     }
 
     #[test]
@@ -410,18 +435,93 @@ mod tests {
         cl.parse_commit(&release_types(), &commit);
 
         assert_eq!(cl.commits.len(), 1);
-        assert_eq!(cl.commits[0].breaking, "config format changed from YAML to TOML");
+        assert_eq!(cl.commits[0].breaking, vec!["config format changed from YAML to TOML"]);
+    }
+
+    // Spec: "A footer's value MAY contain spaces and newlines, and parsing MUST terminate
+    // when the next valid footer token/separator pair is observed"
+    #[test]
+    fn spec_breaking_change_footer_wrapped_over_lines() {
+        let mut cl = Changelog::new();
+        let body = "Some body text.\n\n\
+            BREAKING CHANGE: workflows that relied on the built-in identity must set\n\
+            GIT_AUTHOR_NAME and GIT_AUTHOR_EMAIL, or git's user.name and user.email.\n\
+            \n\
+            Closes #16";
+        let commit = Commit::new("f4", "feat!: remove the built-in default commit author", body);
+        cl.parse_commit(&release_types(), &commit);
+
+        assert_eq!(cl.commits.len(), 1);
+        assert_eq!(
+            cl.commits[0].breaking,
+            vec!["workflows that relied on the built-in identity must set GIT_AUTHOR_NAME and GIT_AUTHOR_EMAIL, or git's user.name and user.email."],
+        );
     }
 
     #[test]
-    fn spec_multiple_breaking_changes_last_one_wins() {
+    fn spec_breaking_change_footer_ends_at_next_footer() {
+        let mut cl = Changelog::new();
+        let body = "BREAKING CHANGE: the config file moved\nto the project root\nRefs: #12";
+        let commit = Commit::new("f5", "feat: move config", body);
+        cl.parse_commit(&release_types(), &commit);
+
+        assert_eq!(cl.commits.len(), 1);
+        assert_eq!(cl.commits[0].breaking, vec!["the config file moved to the project root"]);
+    }
+
+    #[test]
+    fn spec_breaking_change_footer_ends_at_blank_line() {
+        let mut cl = Changelog::new();
+        let body = "BREAKING CHANGE: removed the --init flag\n\nA trailing paragraph.";
+        let commit = Commit::new("f6", "feat: new setup", body);
+        cl.parse_commit(&release_types(), &commit);
+
+        assert_eq!(cl.commits.len(), 1);
+        assert_eq!(cl.commits[0].breaking, vec!["removed the --init flag"]);
+    }
+
+    /// The BREAKING CHANGES section of the notes written for the parsed commits
+    fn breaking_section(cl: &mut Changelog) -> String {
+        cl.next_release_version = "v2.0.0".to_string();
+        cl.write_notes(&"v1.0.0".to_string(), &default_types(), "https://github.com/o/r").unwrap();
+        cl.notes.split("### BREAKING CHANGES\r\n").nth(1).unwrap_or_default().to_string()
+    }
+
+    // Spec: footers can repeat, so every breaking change of a commit is listed
+    #[test]
+    fn spec_every_breaking_change_footer_is_listed() {
         let mut cl = Changelog::new();
         let body = "BREAKING CHANGE: first breaking\n\nBREAKING CHANGE: second breaking";
         let commit = Commit::new("f2", "feat: multiple breaks", body);
         cl.parse_commit(&release_types(), &commit);
 
         assert_eq!(cl.commits.len(), 1);
-        assert_eq!(cl.commits[0].breaking, "second breaking");
+        assert_eq!(breaking_section(&mut cl), "- first breaking\r\n- second breaking\r\n");
+    }
+
+    // Spec: "BREAKING-CHANGE MUST be synonymous with BREAKING CHANGE, when used as a token in a footer"
+    #[test]
+    fn spec_breaking_change_hyphen_token() {
+        let mut cl = Changelog::new();
+        let commit = Commit::new("f7", "feat: new setup", "BREAKING-CHANGE: removed the --init flag");
+        cl.parse_commit(&release_types(), &commit);
+
+        assert_eq!(cl.commits.len(), 1);
+        assert_eq!(breaking_section(&mut cl), "- removed the --init flag\r\n");
+    }
+
+    #[test]
+    fn spec_breaking_change_footers_mixed_with_wrapping() {
+        let mut cl = Changelog::new();
+        let body = "BREAKING CHANGE: the config file moved\nto the project root\nBREAKING-CHANGE: removed the --init flag\nRefs: #12";
+        let commit = Commit::new("f8", "feat: new setup", body);
+        cl.parse_commit(&release_types(), &commit);
+
+        assert_eq!(cl.commits.len(), 1);
+        assert_eq!(
+            breaking_section(&mut cl),
+            "- the config file moved to the project root\r\n- removed the --init flag\r\n",
+        );
     }
 
     #[test]
@@ -432,7 +532,7 @@ mod tests {
         cl.parse_commit(&release_types(), &commit);
 
         assert_eq!(cl.commits.len(), 1);
-        assert_eq!(cl.commits[0].breaking, "footer takes precedence");
+        assert_eq!(cl.commits[0].breaking, vec!["footer takes precedence"]);
     }
 
     // BREAKING CHANGE footer on unrecognized type still triggers parsing via fallback
@@ -446,7 +546,7 @@ mod tests {
         assert_eq!(cl.commits[0].section_type, "chore");
         assert_eq!(cl.commits[0].scope, "deps");
         assert_eq!(cl.commits[0].desc, "upgrade lib");
-        assert_eq!(cl.commits[0].breaking, "api changed");
+        assert_eq!(cl.commits[0].breaking, vec!["api changed"]);
     }
 
     // Spec: "Breaking changes MUST be indicated ... by appending a ! after the type/scope"
@@ -459,7 +559,7 @@ mod tests {
         assert_eq!(cl.commits.len(), 1);
         assert_eq!(cl.commits[0].section_type, "feat");
         assert_eq!(cl.commits[0].desc, "drop legacy support");
-        assert_eq!(cl.commits[0].breaking, "drop legacy support");
+        assert_eq!(cl.commits[0].breaking, vec!["drop legacy support"]);
     }
 
     #[test]
@@ -472,7 +572,7 @@ mod tests {
         assert_eq!(cl.commits[0].section_type, "fix");
         assert_eq!(cl.commits[0].scope, "api");
         assert_eq!(cl.commits[0].desc, "rename endpoint");
-        assert_eq!(cl.commits[0].breaking, "rename endpoint");
+        assert_eq!(cl.commits[0].breaking, vec!["rename endpoint"]);
     }
 
     #[test]
@@ -482,7 +582,7 @@ mod tests {
         cl.parse_commit(&release_types(), &commit);
 
         assert_eq!(cl.commits.len(), 1);
-        assert_eq!(cl.commits[0].breaking, "OAuth 1.0 no longer supported");
+        assert_eq!(cl.commits[0].breaking, vec!["OAuth 1.0 no longer supported"]);
     }
 
     // Multiple commits of the same type should all be captured
@@ -507,7 +607,7 @@ mod tests {
             section_type: "feat".to_string(),
             scope: "".to_string(),
             desc: "initial feature".to_string(),
-            breaking: "".to_string(),
+            breaking: vec![],
             hash: "abc123".to_string(),
         });
 
@@ -528,7 +628,7 @@ mod tests {
             section_type: "feat".to_string(),
             scope: "".to_string(),
             desc: "new feature".to_string(),
-            breaking: "".to_string(),
+            breaking: vec![],
             hash: "def456".to_string(),
         });
 
@@ -544,11 +644,11 @@ mod tests {
         // Add fix first, then feat - output should order feat before fix
         cl.commits.push(ChangelogCommit {
             section_type: "fix".to_string(), scope: "".to_string(),
-            desc: "a fix".to_string(), breaking: "".to_string(), hash: "aaa".to_string(),
+            desc: "a fix".to_string(), breaking: vec![], hash: "aaa".to_string(),
         });
         cl.commits.push(ChangelogCommit {
             section_type: "feat".to_string(), scope: "".to_string(),
-            desc: "a feature".to_string(), breaking: "".to_string(), hash: "bbb".to_string(),
+            desc: "a feature".to_string(), breaking: vec![], hash: "bbb".to_string(),
         });
 
         cl.write_notes(&"".to_string(), &default_types(), "https://github.com/o/r").unwrap();
@@ -564,11 +664,11 @@ mod tests {
         cl.next_release_version = "v1.0.0".to_string();
         cl.commits.push(ChangelogCommit {
             section_type: "fix".to_string(), scope: "parser".to_string(),
-            desc: "fix parsing".to_string(), breaking: "".to_string(), hash: "c1".to_string(),
+            desc: "fix parsing".to_string(), breaking: vec![], hash: "c1".to_string(),
         });
         cl.commits.push(ChangelogCommit {
             section_type: "fix".to_string(), scope: "parser".to_string(),
-            desc: "fix edge case".to_string(), breaking: "".to_string(), hash: "c2".to_string(),
+            desc: "fix edge case".to_string(), breaking: vec![], hash: "c2".to_string(),
         });
 
         cl.write_notes(&"".to_string(), &default_types(), "https://github.com/o/r").unwrap();
@@ -584,7 +684,7 @@ mod tests {
         cl.next_release_version = "v2.0.0".to_string();
         cl.commits.push(ChangelogCommit {
             section_type: "feat".to_string(), scope: "".to_string(),
-            desc: "new api".to_string(), breaking: "old api removed".to_string(), hash: "brk1".to_string(),
+            desc: "new api".to_string(), breaking: vec!["old api removed".to_string()], hash: "brk1".to_string(),
         });
 
         cl.write_notes(&"v1.0.0".to_string(), &default_types(), "https://github.com/o/r").unwrap();
