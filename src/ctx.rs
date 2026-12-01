@@ -360,6 +360,11 @@ impl Ctx {
         let git_api = Git::new(&token)
             .context("failed to create git api")?;
 
+        // The release commit needs an identity, so check it before any file changes
+        if !preview {
+            git_api.check_identity()?;
+        }
+
         let github_api = GithubApi::new(
             &token,
             &git_api.owner,
