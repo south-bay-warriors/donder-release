@@ -9,12 +9,35 @@ on:
         type: choice
         options:
           - release
-          - beta
+          - prerelease
 
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      # main releases the current major: stable releases go to npm "latest", prereleases
+      # use the "beta" pre-id and npm tag. next prereleases the upcoming major with the
+      # "next" pre-id and npm tag, and is released as stable once it's merged into main.
+      - name: Resolve release channel
+        id: channel
+        run: |
+          case "$BRANCH/$TYPE" in
+            main/release)
+              echo "npm_tag=latest" >> "$GITHUB_OUTPUT" ;;
+            main/prerelease)
+              echo "pre_id=beta" >> "$GITHUB_OUTPUT"
+              echo "npm_tag=beta" >> "$GITHUB_OUTPUT" ;;
+            next/prerelease)
+              echo "pre_id=next" >> "$GITHUB_OUTPUT"
+              echo "npm_tag=next" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::Can't run a $TYPE from $BRANCH: releases run from main, prereleases from main or next"
+              exit 1 ;;
+          esac
+        env:
+          BRANCH: ${{ github.ref_name }}
+          TYPE: ${{ inputs.type }}
+
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -36,21 +59,33 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
+      - run: cargo build
+
+      # Installation tokens expire after one hour, so mint it after the build
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
       - name: Run donder-release
         id: donder
         run: |
           VERSION_BEFORE=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
-          if [ "${{ inputs.type }}" = "beta" ]; then
-            cargo run -- --pre-id beta
+          if [ -n "$PRE_ID" ]; then
+            cargo run -- --pre-id "$PRE_ID"
           else
             cargo run
           fi
           VERSION_AFTER=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
           if [ "$VERSION_BEFORE" != "$VERSION_AFTER" ]; then
-            echo "released=true" >> $GITHUB_OUTPUT
+            echo "released=true" >> "$GITHUB_OUTPUT"
           fi
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          PRE_ID: ${{ steps.channel.outputs.pre_id }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GIT_AUTHOR_NAME: ${{ vars.RELEASE_GIT_AUTHOR_NAME }}
+          GIT_AUTHOR_EMAIL: ${{ vars.RELEASE_GIT_AUTHOR_EMAIL }}
 
       - name: Publish to crates.io
         if: steps.donder.outputs.released == 'true'
@@ -60,11 +95,7 @@ jobs:
 
       - name: Publish to npm
         if: steps.donder.outputs.released == 'true'
-        run: |
-          if [ "${{ inputs.type }}" = "beta" ]; then
-            npm publish --tag beta
-          else
-            npm publish
-          fi
+        run: npm publish --tag "$NPM_TAG"
         env:
+          NPM_TAG: ${{ steps.channel.outputs.npm_tag }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
