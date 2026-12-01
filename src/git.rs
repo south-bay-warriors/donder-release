@@ -29,7 +29,9 @@ const DEFAULT_EMAIL: &str = "support@southbaywarriors.com";
 
 /// Parses a git remote URL and returns (host, owner, repo).
 fn parse_origin_url(url: &str) -> Result<(String, String, String)> {
-    let re = Regex::new(r"(git@|https://)([\w\.@]+)(/|:)([\w,\-,_\.]+)/([\w,\-,_\.]+?)(?:\.git)?/?$").unwrap();
+    // Credentials in an HTTPS remote (https://user:token@host/...) are dropped,
+    // so they never reach the public links built from the host
+    let re = Regex::new(r"(git@|https://)(?:[^@/]+@)?([\w\.]+)(/|:)([\w,\-,_\.]+)/([\w,\-,_\.]+?)(?:\.git)?/?$").unwrap();
     let caps = re.captures(url)
         .context(format!("failed to parse remote url: {}", url))?;
 
@@ -947,6 +949,22 @@ mod tests {
         assert_eq!(repo, "com.example.subdomain");
     }
 
+    #[test]
+    fn parse_origin_url_https_drops_token() {
+        let (host, owner, repo) = parse_origin_url("https://ghp_example123@github.com/owner/repo.git").unwrap();
+        assert_eq!(host, "github.com");
+        assert_eq!(owner, "owner");
+        assert_eq!(repo, "repo");
+    }
+
+    #[test]
+    fn parse_origin_url_https_drops_username_and_password() {
+        let (host, owner, repo) = parse_origin_url("https://x-access-token:ghs_example123@github.com/owner/repo.git").unwrap();
+        assert_eq!(host, "github.com");
+        assert_eq!(owner, "owner");
+        assert_eq!(repo, "repo");
+    }
+
     // remote_url and origin_url tests
 
     /// A Git built the way Git::new builds it from a parsed remote
@@ -988,6 +1006,15 @@ mod tests {
     fn origin_url_without_token() {
         let git = git_for_remote("", "github.com", "owner", "repo");
         assert_eq!(git.origin_url(), "https://github.com/owner/repo");
+    }
+
+    #[test]
+    fn credentials_in_the_remote_stay_out_of_public_links() {
+        let (host, owner, repo) = parse_origin_url("https://ghp_example123@github.com/owner/repo.git").unwrap();
+        let git = git_for_remote("ghs_abc123", &host, &owner, &repo);
+
+        assert_eq!(git.origin_url(), "https://github.com/owner/repo");
+        assert_eq!(git.repo_url, "https://x-access-token:ghs_abc123@github.com/owner/repo.git");
     }
 
     #[test]
